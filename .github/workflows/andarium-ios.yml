@@ -116,6 +116,8 @@ jobs:
           done
           python3 -m venv "$RUNNER_TEMP/andarium-tools"
           "$RUNNER_TEMP/andarium-tools/bin/python" -m pip install --disable-pip-version-check meson mako pyyaml packaging
+          ln -sf "$(brew --prefix bison)/bin/bison" "$RUNNER_TEMP/andarium-tools/bin/bison"
+          ln -sf "$(brew --prefix flex)/bin/flex" "$RUNNER_TEMP/andarium-tools/bin/flex"
           printf '%s\n' "$RUNNER_TEMP/andarium-tools/bin" >> "$GITHUB_PATH"
           if ! xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
             xcodebuild -downloadComponent MetalToolchain
