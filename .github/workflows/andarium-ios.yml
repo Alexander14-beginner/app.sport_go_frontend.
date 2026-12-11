@@ -117,7 +117,6 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/andarium-tools"
           "$RUNNER_TEMP/andarium-tools/bin/python" -m pip install --disable-pip-version-check meson mako pyyaml packaging
           ln -sf "$(brew --prefix bison)/bin/bison" "$RUNNER_TEMP/andarium-tools/bin/bison"
-          ln -sf "$(brew --prefix flex)/bin/flex" "$RUNNER_TEMP/andarium-tools/bin/flex"
           printf '%s\n' "$RUNNER_TEMP/andarium-tools/bin" >> "$GITHUB_PATH"
           if ! xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
             xcodebuild -downloadComponent MetalToolchain
@@ -156,6 +155,18 @@ jobs:
           cd andarium
           dependencies/prepare.sh --product apple-gpu-vulkan-experiment
           dependencies/prepare.sh --product ios-network
+          python3 - <<'PY'
+          from pathlib import Path
+          script = Path("dependencies/build-apple-gpu.sh")
+          contents = script.read_text()
+          for language in ("c", "cpp"):
+              prefix = f"{language}_args = ['-arch', 'arm64', '-target', '$TARGET',"
+              if contents.count("\n" + prefix) != 1:
+                  raise RuntimeError(f"Unexpected {language} cross flags")
+              contents = contents.replace("\n" + prefix, "\n" + prefix +
+                  " '-DUTIL_ARCH_LITTLE_ENDIAN=1', '-DUTIL_ARCH_BIG_ENDIAN=0',", 1)
+          script.write_text(contents)
+          PY
           dependencies/build-apple-gpu.sh --platform ios
           dependencies/build-ios-network.sh --platform ios
 
