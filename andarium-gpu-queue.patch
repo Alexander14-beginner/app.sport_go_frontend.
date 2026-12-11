@@ -1,0 +1,326 @@
+diff --git a/darwin/device/gpu/deferred_fences.cpp b/darwin/device/gpu/deferred_fences.cpp
+index d9f9327..b759bb6 100644
+--- a/darwin/device/gpu/deferred_fences.cpp
++++ b/darwin/device/gpu/deferred_fences.cpp
+@@ -42,14 +42,14 @@ namespace {
+ } // namespace
+ 
+ DeferredFences::DeferredFences()
++    : completions_(protocol::maximumVirtqueueSize)
+ {
+     pending_.reserve(protocol::maximumVirtqueueSize);
+-    completions_.reserve(protocol::maximumVirtqueueSize);
+ }
+ 
+ bool DeferredFences::full() const noexcept
+ {
+-    return pending_.size() + completions_.size() >=
++    return pending_.size() + completionCount_ >=
+         protocol::maximumVirtqueueSize;
+ }
+ 
+@@ -90,15 +90,9 @@ void DeferredFences::defer(
+ 
+ void DeferredFences::forgetContext(std::uint32_t contextId)
+ {
+-    std::size_t completed = 0;
+-    for (std::size_t index = 0; index < pending_.size();) {
+-        if (pending_[index].fence.contextId != contextId) {
+-            ++index;
+-            continue;
+-        }
+-        complete(index);
+-        ++completed;
+-    }
++    const auto completed = completeMatching([contextId](const Pending& pending) {
++        return pending.fence.contextId == contextId;
++    });
+     std::erase_if(ringEscapes_, [contextId](const RingEscapes& escapes) {
+         return escapes.contextId == contextId;
+     });
+@@ -117,11 +111,7 @@ void DeferredFences::forgetContext(std::uint32_t contextId)
+ 
+ std::size_t DeferredFences::completeAll()
+ {
+-    std::size_t completed = 0;
+-    while (!pending_.empty()) {
+-        complete(0);
+-        ++completed;
+-    }
++    const auto completed = completeMatching([](const Pending&) { return true; });
+     ringEscapes_.clear();
+     orderingRelaxed_ = false;
+     busyPolls_ = 0;
+@@ -137,11 +127,10 @@ std::size_t DeferredFences::completeAll()
+ }
+ 
+ bool DeferredFences::settle(
+-    std::size_t index,
++    Pending& pending,
+     int status,
+     Clock::time_point now)
+ {
+-    auto& pending = pending_[index];
+     if (status == EBUSY) {
+         auto& escapes = escapesForRing(pending.fence);
+         const bool stopped = ringHasStoppedRetiring(escapes.consecutive);
+@@ -176,35 +165,42 @@ bool DeferredFences::settle(
+         }
+         escapes.consecutive = 0;
+     }
+-    complete(index);
+     return true;
+ }
+ 
+-void DeferredFences::complete(std::size_t index)
++void DeferredFences::enqueueCompletion(Pending& pending)
+ {
+-    if (completions_.size() == protocol::maximumVirtqueueSize)
++    if (completionCount_ == protocol::maximumVirtqueueSize)
+         throw std::runtime_error("GPU fence completion overflow");
+-    auto& pending = pending_[index];
+-    completions_.push_back(Completion {
++    const auto next = (firstCompletion_ + completionCount_) %
++        protocol::maximumVirtqueueSize;
++    completions_[next] = Completion {
+         .requestId = pending.requestId,
+         .response = std::move(pending.response),
+-    });
+-    pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(index));
++    };
++    ++completionCount_;
+ }
+ 
+ bool DeferredFences::takeCompletion(Completion& completion)
+ {
+-    if (completions_.empty())
++    if (!hasCompletion())
+         return false;
+-    completion = std::move(completions_.front());
+-    completions_.erase(completions_.begin());
++    completion = std::move(completions_[firstCompletion_]);
++    firstCompletion_ = (firstCompletion_ + 1U) % protocol::maximumVirtqueueSize;
++    --completionCount_;
+     return true;
+ }
+ 
+ void DeferredFences::clear() noexcept
+ {
+     pending_.clear();
+-    completions_.clear();
++    for (std::size_t offset = 0; offset < completionCount_; ++offset) {
++        const auto index = (firstCompletion_ + offset) %
++            protocol::maximumVirtqueueSize;
++        completions_[index] = Completion {};
++    }
++    firstCompletion_ = 0;
++    completionCount_ = 0;
+     ringEscapes_.clear();
+     orderingRelaxed_ = false;
+     busyPolls_ = 0;
+diff --git a/darwin/device/gpu/deferred_fences.hpp b/darwin/device/gpu/deferred_fences.hpp
+index e71c73a..d0128d9 100644
+--- a/darwin/device/gpu/deferred_fences.hpp
++++ b/darwin/device/gpu/deferred_fences.hpp
+@@ -9,6 +9,7 @@
+ #include <cstdint>
+ #include <functional>
+ #include <optional>
++#include <utility>
+ #include <vector>
+ 
+ namespace uml::gpu {
+@@ -170,7 +171,7 @@ public:
+     /* A completion is waiting for the transport to take it. */
+     [[nodiscard]] bool hasCompletion() const noexcept
+     {
+-        return !completions_.empty();
++        return completionCount_ != 0;
+     }
+ 
+     /* Completes each held command whose fence the renderer has retired, or
+@@ -183,13 +184,9 @@ public:
+     bool retire(Clock::time_point now, Status&& status, bool backOff = true)
+     {
+         lastLook_ = now;
+-        bool retiredAny = false;
+-        for (std::size_t index = 0; index < pending_.size();) {
+-            if (settle(index, status(pending_[index].fence), now))
+-                retiredAny = true;
+-            else
+-                ++index;
+-        }
++        const bool retiredAny = completeMatching([&](Pending& pending) {
++            return settle(pending, status(pending.fence), now);
++        }) != 0;
+         if (pending_.empty())
+             orderingRelaxed_ = false;
+         if (pending_.empty() || retiredAny)
+@@ -240,12 +237,44 @@ private:
+         unsigned consecutive {};
+     };
+ 
+-    /* Whether the held command at index left the queue. */
++    /* Moves completed commands to the reply queue and compacts the rest in
++     * arrival order. On a renderer error the unvisited commands stay held. */
++    template <typename Ready>
++    std::size_t completeMatching(Ready&& ready)
++    {
++        auto current = pending_.begin();
++        const auto end = pending_.end();
++        while (current != end && !ready(*current))
++            ++current;
++        if (current == end)
++            return 0;
++
++        auto keep = current;
++        try {
++            enqueueCompletion(*current);
++            for (++current; current != end; ++current) {
++                if (ready(*current)) {
++                    enqueueCompletion(*current);
++                } else {
++                    *keep = std::move(*current);
++                    ++keep;
++                }
++            }
++        } catch (...) {
++            pending_.erase(keep, current);
++            throw;
++        }
++        const auto completed = static_cast<std::size_t>(end - keep);
++        pending_.erase(keep, end);
++        return completed;
++    }
++
++    /* Whether the held command is ready for its reply. */
+     [[nodiscard]] bool settle(
+-        std::size_t index,
++        Pending& pending,
+         int status,
+         Clock::time_point now);
+-    void complete(std::size_t index);
++    void enqueueCompletion(Pending& pending);
+     [[nodiscard]] RingEscapes& escapesForRing(const DeferredFence& fence);
+     void reportOverdueFence(
+         const Pending& pending,
+@@ -253,7 +282,10 @@ private:
+     void reportRingStoppedRetiring(const DeferredFence& fence) const noexcept;
+ 
+     std::vector<Pending> pending_;
++    /* Preallocated reply ring, so draining it never shifts pending replies. */
+     std::vector<Completion> completions_;
++    std::size_t firstCompletion_ {};
++    std::size_t completionCount_ {};
+     std::vector<RingEscapes> ringEscapes_;
+     /* Set when an overdue fence releases queue ordering, and cleared once
+      * every held command has completed. */
+diff --git a/tests/unit/gpu/virtio_gpu_device_lifetime_tests.cpp b/tests/unit/gpu/virtio_gpu_device_lifetime_tests.cpp
+index 03ee40e..e6a0e12 100644
+--- a/tests/unit/gpu/virtio_gpu_device_lifetime_tests.cpp
++++ b/tests/unit/gpu/virtio_gpu_device_lifetime_tests.cpp
+@@ -3881,6 +3881,95 @@ void heldAndCompletedFencesShareTheQueueCapacity()
+     require(!fences.full());
+ }
+ 
++void fenceBatchesKeepReplyOrderAcrossWraparound()
++{
++    DeferredFences fences;
++    const auto now = DeferredFences::Clock::now();
++    protocol::GpuControlHeader header {};
++    header.contextId = 7;
++    const auto capacity = protocol::maximumVirtqueueSize;
++    const auto consumed = capacity / 4U;
++    const auto defer = [&](std::uint64_t id) {
++        require(!fences.full());
++        fences.defer(id, header, {static_cast<std::uint8_t>(id)},
++            {.contextId = header.contextId, .cookie = id}, now);
++    };
++    DeferredFences::Completion completion;
++    const auto take = [&](std::uint64_t id) {
++        require(fences.takeCompletion(completion));
++        require(completion.requestId == id);
++        require(completion.response.size() == 1);
++        require(completion.response.front() == static_cast<std::uint8_t>(id));
++    };
++
++    for (std::uint64_t id = 0; id < capacity; ++id)
++        defer(id);
++    require(fences.full());
++    require(fences.retire(now, [](const DeferredFence& fence) {
++        return fence.cookie % 2U == 0 ? 0 : EBUSY;
++    }));
++    for (std::uint64_t id = 0; id < consumed * 2U; id += 2U)
++        take(id);
++    for (std::uint64_t id = capacity; id < capacity + consumed; ++id)
++        defer(id);
++    require(fences.retire(now, [](const DeferredFence&) { return 0; }));
++    require(fences.empty());
++    require(fences.full());
++
++    for (std::uint64_t id = consumed * 2U; id < capacity; id += 2U)
++        take(id);
++    for (std::uint64_t id = 1; id < capacity; id += 2U)
++        take(id);
++    for (std::uint64_t id = capacity; id < capacity + consumed; ++id)
++        take(id);
++    require(!fences.hasCompletion());
++    require(!fences.takeCompletion(completion));
++
++    defer(1);
++    require(fences.retire(now, [](const DeferredFence&) { return 0; }));
++    defer(2);
++    fences.clear();
++    require(fences.empty());
++    require(!fences.hasCompletion());
++    defer(3);
++    require(fences.retire(now, [](const DeferredFence&) { return 0; }));
++    take(3);
++}
++
++void aFailedFencePollKeepsTheUnprocessedCommands()
++{
++    DeferredFences fences;
++    const auto now = DeferredFences::Clock::now();
++    protocol::GpuControlHeader header {};
++    header.contextId = 5;
++    for (std::uint64_t id = 1; id <= 6; ++id) {
++        fences.defer(id, header, {},
++            {.contextId = header.contextId, .cookie = id}, now);
++    }
++
++    bool failed = false;
++    try {
++        fences.retire(now, [](const DeferredFence& fence) {
++            if (fence.cookie == 5)
++                return EIO;
++            return fence.cookie % 2U == 0 ? EBUSY : 0;
++        });
++    } catch (const std::runtime_error&) {
++        failed = true;
++    }
++    require(failed);
++    require(!fences.empty());
++    require(fences.retire(now, [](const DeferredFence&) { return 0; }));
++    require(fences.empty());
++
++    DeferredFences::Completion completion;
++    for (const auto id : {1U, 3U, 2U, 4U, 5U, 6U}) {
++        require(fences.takeCompletion(completion));
++        require(completion.requestId == id);
++    }
++    require(!fences.takeCompletion(completion));
++}
++
+ /* The poll of the held fences backs off while every one of them stays busy,
+  * and the 15 s windows of the escape count on the clock, not on the polls:
+  * the first window ends at the first poll at or after the deadline, which is
+@@ -4360,6 +4449,8 @@ int main()
+     aDestroyedContextsHeldFencesComplete();
+     aReusedContextIdStartsWithALiveRing();
+     heldAndCompletedFencesShareTheQueueCapacity();
++    fenceBatchesKeepReplyOrderAcrossWraparound();
++    aFailedFencePollKeepsTheUnprocessedCommands();
+     theFencePollBacksOffAndTheWindowsFollowTheClock();
+     theFencePollStartsOverWhenTheFencesMove();
+     aLookIsDueOnceTheFirstIntervalHasPassed();
