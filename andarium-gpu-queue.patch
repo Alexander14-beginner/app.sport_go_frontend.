@@ -215,6 +215,95 @@ index e71c73a..d0128d9 100644
      std::vector<RingEscapes> ringEscapes_;
      /* Set when an overdue fence releases queue ordering, and cleared once
       * every held command has completed. */
+diff --git a/darwin/device/gpu/native_display_ios.mm b/darwin/device/gpu/native_display_ios.mm
+index 5d0efca..8c37c18 100644
+--- a/darwin/device/gpu/native_display_ios.mm
++++ b/darwin/device/gpu/native_display_ios.mm
+@@ -91,6 +91,7 @@ struct NativeDisplayState final :
+               width, height, maximumDimension, autoResizeGuest)
+         , grantedRate(refreshRate == 120U ? 120U : 60U)
+         , modeRate(grantedRate)
++        , paceFrames(!TARGET_OS_SIMULATOR && !hostIsMacOrVision())
+     {
+     }
+ 
+@@ -117,9 +118,8 @@ struct NativeDisplayState final :
+     void publishGuestSize(DisplaySize size) noexcept;
+     void requestRedraw() noexcept;
+     void shutdown() noexcept override;
+-    /* The display link of a run that was granted the 120 Hz mode (grantedRate
+-     * above 60): it paces the presents, runs only while frames arrive and asks
+-     * iOS for the rate the guest renders at (present_pacer.hpp). All of it runs
++    /* The display link paces the presents while frames arrive and asks
++     * iOS for a rate within the guest display mode (present_pacer.hpp). It runs
+      * on the main thread but requestPacedRedraw, which any thread may call. */
+     void requestPacedRedraw() noexcept;
+     /* Wakes the link, or draws the frame itself if the view has no scene to
+@@ -142,7 +142,7 @@ struct NativeDisplayState final :
+     /* The scene a link is to be made on: the view's, but not one that has
+      * disconnected. */
+     [[nodiscard]] UIWindowScene* viewScene() const noexcept;
+-    /* Draws the newest frame as the 60 Hz path does, for a view that has no
++    /* Draws the newest frame immediately for a view that has no
+      * scene to make a link on, and asks again shortly if there was no
+      * drawable: one delay at a time, up to the pacer's limit for the frame
+      * (which a draw of another frame renews and nothing else does). */
+@@ -152,10 +152,11 @@ struct NativeDisplayState final :
+     /* The rate the run was granted, once and for all before the guest booted
+      * (NativeDisplay::grantedRefreshRate), and the rate of the mode the guest
+      * has now: the granted rate for a size that can state it, 60 for one that
+-     * cannot (the device notes each mode it states). The path follows the
+-     * grant and the pacer's ceiling follows the mode. */
++     * cannot (the device notes each mode it states). The pacer's ceiling
++     * follows the mode. */
+     const std::uint32_t grantedRate;
+     std::atomic_uint32_t modeRate;
++    const bool paceFrames;
+     /* A frame, or a change of what is shown, that no tick has presented yet,
+      * and whether the link is running: the two flags every thread shares. */
+     std::atomic_bool frameWaiting {};
+@@ -493,7 +494,7 @@ void NativeDisplayState::resetGuestSession() noexcept
+ 
+ void NativeDisplayState::requestRedraw() noexcept
+ {
+-    if (grantedRate > 60U) {
++    if (paceFrames) {
+         requestPacedRedraw();
+         return;
+     }
+@@ -618,7 +619,7 @@ void NativeDisplayState::drawWithoutLink() noexcept
+     MTKView* nativeView = view;
+     if (nativeView == nil)
+         return;
+-    /* The frame is drawn now, as the 60 Hz path draws it, so that it is not
++    /* The frame is drawn immediately so that it is not
+      * left unshown for want of a link. With no frame arrived since the last
+      * draw and none owed there is nothing to draw. */
+     if (!frameWaiting.exchange(false, std::memory_order_seq_cst) &&
+diff --git a/docs/graphics.md b/docs/graphics.md
+index 14aca90..2e38b2c 100644
+--- a/docs/graphics.md
++++ b/docs/graphics.md
+@@ -65,14 +65,11 @@ Presentation:
+   readback path. Venus scanouts keep their native Metal textures. Presentation
+   needs no host fence of its own: the guest flushes a scanout only after the
+   fence of the rendering it shows has retired.
+-- The iOS display presents on each guest flush at its one 60 Hz mode. When the
+-  boot asks for the 120 Hz mode (Andarium's "120 Hz" setting) and the runtime
+-  grants it for the boot view's screen and size, the mode's EDID says 120 and a
+-  display link (`darwin/device/gpu/present_pacer.hpp`) paces the presents
+-  instead, following the rate the guest renders at, retrying a present that
+-  found no drawable and pausing when no frame waits
+-  ([Display refresh rate](../Kernarium/README.md#display-refresh-rate)). A
+-  refused run, macOS and visionOS keep the flush-driven path. The statistics'
++- On iPhone and iPad, a display link (`darwin/device/gpu/present_pacer.hpp`)
++  paces presentations at 60 Hz by default. When the runtime grants Andarium's
++  120 Hz setting, the guest's EDID says 120 and the link can adapt up to 120 Hz.
++  The link retries a presentation that finds no drawable and sleeps when no
++  frame waits. The simulator, macOS and visionOS use flush-driven presentation. The statistics'
+   `offered_frames` count every accepted guest update once (direct scanout,
+   2-D flush and readback).
+ - VNC is a macOS consumer of the same renderer for diagnostics and remote
 diff --git a/tests/unit/gpu/virtio_gpu_device_lifetime_tests.cpp b/tests/unit/gpu/virtio_gpu_device_lifetime_tests.cpp
 index 03ee40e..e6a0e12 100644
 --- a/tests/unit/gpu/virtio_gpu_device_lifetime_tests.cpp
