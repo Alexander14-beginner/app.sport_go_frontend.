@@ -1,0 +1,224 @@
+name: Build Andarium GPU runtime
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - andarium-gpu-queue.patch
+      - package_ipa.py
+      - .github/workflows/andarium-ios.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: andarium-ios-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  runtime:
+    runs-on: xcode-27
+    timeout-minutes: 75
+    env:
+      ANDARIUM_TAG: andarium-1.2
+      ANDARIUM_COMMIT: bed988d66df0b767f0b508db6bada10fbda86707
+      ANDARIUM_RUNTIME: KRuntime_Android_6_18_4K
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Check out and patch Andarium
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$ANDARIUM_TAG" https://github.com/imxieyi/Kernarium.git andarium
+          test "$(git -C andarium rev-parse HEAD)" = "$ANDARIUM_COMMIT"
+          git -C andarium apply --check "$GITHUB_WORKSPACE/andarium-gpu-queue.patch"
+          git -C andarium apply "$GITHUB_WORKSPACE/andarium-gpu-queue.patch"
+          git -C andarium diff --check
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+      - name: Run GPU queue regression tests on Apple Silicon
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          if [ -d /Applications/Xcode_27.2.app/Contents/Developer ]; then
+            export DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer
+            printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          cd andarium
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          names = (
+              "aReusedContextIdStartsWithALiveRing",
+              "heldAndCompletedFencesShareTheQueueCapacity",
+              "fenceBatchesKeepReplyOrderAcrossWraparound",
+              "aFailedFencePollKeepsTheUnprocessedCommands",
+              "theFencePollBacksOffAndTheWindowsFollowTheClock",
+              "theFencePollStartsOverWhenTheFencesMove",
+              "aLookIsDueOnceTheFirstIntervalHasPassed",
+              "theFencePollDeadlineOnlyMovesTowardsNow",
+              "aTimerIsStampedBeforeItIsProgrammed",
+          )
+          source = Path("tests/unit/gpu/virtio_gpu_device_lifetime_tests.cpp").read_text()
+          harness = (
+              '#include "deferred_fences.hpp"\n#include "fence_deadline.hpp"\n'
+              '#include <cerrno>\n#include <cstdio>\n#include <cstdlib>\n#include <stdexcept>\n'
+              'using namespace uml::gpu;\n'
+              'void require(bool condition, const char* message = "condition failed") {\n'
+              '    if (!condition) { std::fputs(message, stderr); std::abort(); }\n'
+              '}\n'
+          )
+          for name in names:
+              match = re.search(rf"^void {name}\(\)\n\{{.*?^\}}", source, re.M | re.S)
+              if match is None:
+                  raise RuntimeError(f"Missing test: {name}")
+              harness += match[0] + "\n"
+          harness += "int main() {\n"
+          harness += "".join(f'    {name}(); std::puts("PASS {name}");\n' for name in names)
+          harness += "}\n"
+          (Path(os.environ["RUNNER_TEMP"]) / "andarium-fence-tests.cpp").write_text(harness)
+          PY
+          xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Werror -O2 \
+            -Idarwin/device/gpu -Idarwin/device/vhost_user \
+            darwin/device/gpu/deferred_fences.cpp "$RUNNER_TEMP/andarium-fence-tests.cpp" \
+            -o "$RUNNER_TEMP/andarium-fence-tests"
+          "$RUNNER_TEMP/andarium-fence-tests"
+
+      - name: Prepare build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          packages=()
+          package_count=0
+          for formula in cmake ninja pkgconf autoconf automake gettext libtool gperf groff bison flex rsync; do
+            if ! brew list --versions "$formula" >/dev/null; then
+              packages+=("$formula")
+              package_count=$((package_count + 1))
+            fi
+          done
+          if (( package_count > 0 )); then
+            brew install "${packages[@]}"
+          fi
+          for formula in gettext libtool bison flex; do
+            printf '%s/bin\n' "$(brew --prefix "$formula")" >> "$GITHUB_PATH"
+          done
+          python3 -m venv "$RUNNER_TEMP/andarium-tools"
+          "$RUNNER_TEMP/andarium-tools/bin/python" -m pip install --disable-pip-version-check meson mako pyyaml packaging
+          printf '%s\n' "$RUNNER_TEMP/andarium-tools/bin" >> "$GITHUB_PATH"
+          if ! xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+
+      - name: Install verified release inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd andarium
+          input_dir="$RUNNER_TEMP/andarium-inputs"
+          mkdir -p "$input_dir" kernel/mainline-6.18/artifacts
+          release_dir=lineage24-mainline6.18-4k-20261201-los24-r33
+          kernel_bundle=android-6.18-arm64-4k-order3-fix-d1
+          release_url="https://github.com/imxieyi/Kernarium/releases/download/$ANDARIUM_TAG"
+          fetch() {
+            local file="$1"
+            local digest="$2"
+            curl --fail --location --silent --show-error --retry 4 \
+              --connect-timeout 20 --max-time 700 "$release_url/$file" --output "$input_dir/$file"
+            printf '%s  %s\n' "$digest" "$input_dir/$file" | shasum -a 256 -c
+          }
+          fetch "$kernel_bundle.tar.gz" 4c193d43493822c6d263e8d5683bb1783b3ae761a9d0660d35c55117f67dd8a4
+          fetch "$release_dir.tar.gz" 16213c57d17ddaeb0831e20f444428ea8ccb7e48ed7957f21c9b4057bdccc237
+          fetch "$release_dir-aot.tar.gz" ea0d65feaf759e12eb488c12e4a0516bc9ba9dea5395040331741607b0ae2856
+          tar -xzf "$input_dir/$kernel_bundle.tar.gz" -C kernel/mainline-6.18/artifacts
+          tar -xzf "$input_dir/$release_dir.tar.gz" -C "$input_dir"
+          tar -xzf "$input_dir/$release_dir-aot.tar.gz" -C "$input_dir"
+          python3 android/lineage-24/tools/install-release.py \
+            --source "$input_dir/$release_dir" --aot-artifact "$input_dir/$release_dir-aot"
+
+      - name: Build iPhone GPU and networking dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd andarium
+          dependencies/prepare.sh --product apple-gpu-vulkan-experiment
+          dependencies/prepare.sh --product ios-network
+          dependencies/build-apple-gpu.sh --platform ios
+          dependencies/build-ios-network.sh --platform ios
+
+      - name: Compile the patched device runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd andarium
+          cmake --preset kernarium-ios-device-android
+          cmake --build --preset kernarium-ios-device-android --parallel "$(sysctl -n hw.ncpu)"
+          Kernarium/scripts/package-ios-frameworks.sh --sdk device --runtimes android
+          framework=".build/kernarium-xcframeworks/$ANDARIUM_RUNTIME.xcframework/ios-arm64/$ANDARIUM_RUNTIME.framework"
+          runtime="$framework/$ANDARIUM_RUNTIME"
+          test "$(lipo -archs "$runtime")" = arm64
+          otool -D "$runtime"
+          otool -L "$runtime"
+          xcrun vtool -show-build "$runtime"
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          cp "$runtime" "$GITHUB_WORKSPACE/output/$ANDARIUM_RUNTIME"
+          cd "$GITHUB_WORKSPACE/output"
+          shasum -a 256 "$ANDARIUM_RUNTIME" > SHA256SUMS
+
+      - name: Save device runtime
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Andarium-1.2-GPU-runtime
+          path: output/
+          if-no-files-found: error
+          retention-days: 7
+
+  ipa:
+    runs-on: ubuntu-latest
+    needs: runtime
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: Andarium-1.2-GPU-runtime
+          path: andarium-runtime
+
+      - name: Assemble and verify the iPhone app
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/ipa-tools"
+          "$RUNNER_TEMP/ipa-tools/bin/python" -m pip install --disable-pip-version-check lief==1.0.0
+          curl --fail --location --silent --show-error --retry 4 \
+            --connect-timeout 20 --max-time 700 \
+            https://github.com/imxieyi/Kernarium/releases/download/andarium-1.2/Andarium-1.2-19.ipa \
+            --output "$RUNNER_TEMP/Andarium-1.2-19.ipa"
+          mkdir -p ipa
+          "$RUNNER_TEMP/ipa-tools/bin/python" package_ipa.py \
+            "$RUNNER_TEMP/Andarium-1.2-19.ipa" andarium-runtime ipa/Andarium-1.2-GPU-unsigned.ipa
+          cd ipa
+          sha256sum Andarium-1.2-GPU-unsigned.ipa > SHA256SUMS
+
+      - name: Save Andarium IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Andarium-1.2-GPU-unsigned
+          path: ipa/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
