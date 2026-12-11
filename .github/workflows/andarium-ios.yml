@@ -128,7 +128,7 @@ jobs:
           set -euo pipefail
           cd andarium
           input_dir="$RUNNER_TEMP/andarium-inputs"
-          mkdir -p "$input_dir" kernel/mainline-6.18/artifacts
+          mkdir -p "$input_dir" .build/kernel/artifacts
           release_dir=lineage24-mainline6.18-4k-20261201-los24-r33
           kernel_bundle=android-6.18-arm64-4k-order3-fix-d1
           release_url="https://github.com/imxieyi/Kernarium/releases/download/$ANDARIUM_TAG"
@@ -142,7 +142,8 @@ jobs:
           fetch "$kernel_bundle.tar.gz" 4c193d43493822c6d263e8d5683bb1783b3ae761a9d0660d35c55117f67dd8a4
           fetch "$release_dir.tar.gz" 16213c57d17ddaeb0831e20f444428ea8ccb7e48ed7957f21c9b4057bdccc237
           fetch "$release_dir-aot.tar.gz" ea0d65feaf759e12eb488c12e4a0516bc9ba9dea5395040331741607b0ae2856
-          tar -xzf "$input_dir/$kernel_bundle.tar.gz" -C kernel/mainline-6.18/artifacts
+          tar -xzf "$input_dir/$kernel_bundle.tar.gz" -C .build/kernel/artifacts
+          test -f ".build/kernel/artifacts/$kernel_bundle/kernel/vmlinux"
           tar -xzf "$input_dir/$release_dir.tar.gz" -C "$input_dir"
           tar -xzf "$input_dir/$release_dir-aot.tar.gz" -C "$input_dir"
           python3 android/lineage-24/tools/install-release.py \
